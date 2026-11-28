@@ -1198,7 +1198,7 @@ docker compose up -d
 
 Ou, sem o `compose.yaml`:
 ```sh
-docker run -d --name postgres-lab -p 8080:8080 ghcr.io/infobarbosa/postgres-lab-docker-image:latest
+docker run -d --name postgres-lab -p 8080:8080 ghcr.io/labzinho/postgres-lab-docker-image:latest
 
 ```
 
