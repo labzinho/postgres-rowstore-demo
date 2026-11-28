@@ -25,7 +25,7 @@ A instância executa um container Docker com o **code-server** (Visual Studio Co
 ### Passo 2: Executar o script de provisionamento
 No terminal do CloudShell, execute:
 ```sh
-curl -sS https://raw.githubusercontent.com/infobarbosa/postgres-rowstore-demo/main/launch-lab.sh | bash
+curl -sS https://raw.githubusercontent.com/labzinho/postgres-rowstore-demo/main/launch-lab.sh | bash
 ```
 
 O script realizará de forma automatizada:
@@ -1191,7 +1191,7 @@ Fora do horário de aula, é possível executar o mesmo ambiente em qualquer má
 
 Baixe o `compose.yaml` deste repositório e inicialize o container:
 ```sh
-curl -sSO https://raw.githubusercontent.com/infobarbosa/postgres-rowstore-demo/main/compose.yaml
+curl -sSO https://raw.githubusercontent.com/labzinho/postgres-rowstore-demo/main/compose.yaml
 docker compose up -d
 
 ```

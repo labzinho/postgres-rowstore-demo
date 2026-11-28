@@ -2,7 +2,7 @@
 # ==============================================================================
 # Script de Provisionamento Automático - Laboratório PostgreSQL Rowstore Demo
 # Autor: Prof. Barbosa (infobarbosa@gmail.com)
-# Repositório: https://github.com/infobarbosa/postgres-rowstore-demo
+# Repositório: https://github.com/labzinho/postgres-rowstore-demo
 # ==============================================================================
 
 set -euo pipefail
