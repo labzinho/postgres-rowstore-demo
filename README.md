@@ -1,13 +1,63 @@
-# PostgreSQL - Rowstore Demo
+# Rowstore com PostgreSQL 16
+
 Author: Prof. Barbosa<br>
 Contact: infobarbosa@gmail.com<br>
-Github: [infobarbosa](https://github.com/infobarbosa)
+Github: [labzinho](https://github.com/labzinho)
 
-## Objetivo
-Avaliar de forma rudimentar o comportamento do modelo de armazenamento baseado em linha.<br>
-Para isso faremos uso do PostgreSQL pela sua simplicidade e praticidade.
+Os bancos de dados relacionais tradicionais, como Oracle, MySQL, SQL Server e PostgreSQL, guardam os dados **orientados a linha** (*rowstore*): os atributos de um registro ficam juntos no disco, um ao lado do outro. Este material revisa essa ideia e depois a mostra na prática, abrindo o arquivo físico de uma tabela do PostgreSQL para ver onde cada byte de cada tupla fica — e como o banco gerencia versões (**MVCC**), limpeza de páginas (`VACUUM`) e atributos grandes (`TOAST`).
 
-## Ambiente
+A Parte 1 é uma revisão: o que é um banco relacional, onde uma tabela mora no disco, em que o arranjo em linha difere do colunar e onde cada um se aplica. Na Parte 2 você cria uma tabela, insere, altera e apaga registros, acompanha cada operação no arquivo físico em `$PGDATA/base`, byte a byte, e inspeciona a página de 8 KB por dentro.
+
+Os comandos são copy-paste no terminal do laboratório, na ordem em que aparecem.
+
+---
+
+## O que você vai saber fazer ao final
+
+- Explicar o que é um banco orientado a linha e o que significa "os atributos de um registro ficam juntos".
+- Descrever o caminho de uma tabela até o disco: arquivo (`relfilenode`), página de 8 KB e bloco do sistema de arquivos.
+- Comparar o arranjo em linha com o colunar e prever qual dos dois favorece uma consulta.
+- Distinguir cargas OLTP e OLAP e situar o rowstore numa arquitetura de dados.
+- Ler uma tupla do PostgreSQL num hexdump: cabeçalho `HeapTupleHeaderData` (24 bytes) e colunas da tabela lado a lado.
+- Observar no arquivo o efeito de `CHECKPOINT`, `INSERT`, `DELETE` e `UPDATE` sob o controle multiversão (**MVCC**).
+- Inspecionar uma página de 8 KB com `pageinspect`, acompanhar cadeias **HOT**, comparar `VACUUM` com `VACUUM FULL` e ver o **TOAST** (compressão inline e armazenamento externo em `pg_toast`).
+
+---
+
+## Pré-requisitos
+
+- Acesso ao **AWS Academy** (o ambiente é uma instância EC2 criada por um script, logo a seguir).
+- Um navegador. Nada precisa ser instalado: o PostgreSQL 16 e as ferramentas de inspeção de arquivos já vêm no ambiente.
+
+Fora da aula, o mesmo ambiente roda em qualquer máquina com **Docker**. Veja o [Apêndice A](#a-execução-local).
+
+---
+
+## Índice
+
+[O ambiente](#o-ambiente)
+
+**Parte 1 — Bancos de dados orientados a linha (revisão)**
+
+1. [Rowstore](#1-rowstore)
+
+**Parte 2 — O registro no disco**
+
+2. [A base de dados](#2-a-base-de-dados)
+3. [Operações em linhas (ou registros)](#3-operações-em-linhas-ou-registros)
+4. [Por dentro da página e do MVCC](#4-por-dentro-da-página-e-do-mvcc)
+
+[Referências](#referências)
+
+**Apêndices**
+
+- [A. Execução local](#a-execução-local)
+- [B. Troubleshooting](#b-troubleshooting)
+
+---
+
+## O ambiente
+
 Este laboratório é executado em uma instância **AWS EC2** (`t3.medium`) provisionada automaticamente via **AWS CloudShell**.<br>
 A instância executa um container Docker com o **code-server** (Visual Studio Code direto no navegador) e o **PostgreSQL 16** já embutidos. Todos os comandos do tutorial são executados no terminal do code-server.
 
@@ -66,28 +116,178 @@ Se a sessão do AWS Academy expirar, a instância será parada. **Não execute o
 4. Acesse `http://<NOVO_IP_PUBLICO>:8080`. O container reinicia automaticamente e os dados do PostgreSQL são preservados.
 
 ### Convenções
-Cada bloco de comando do roteiro tem na primeira linha um rótulo, como `# 2.b.1` (seção 2, subseção 2.b, primeiro bloco). Os blocos sem rótulo, logo depois, mostram a saída esperada.
+Cada bloco de comando do roteiro tem na primeira linha um rótulo, como `# 3.b.1` (seção 3, subseção 3.b, primeiro bloco). Os blocos sem rótulo, logo depois, mostram a saída esperada. Os rótulos começam na seção 1.b; a Parte 1 tem poucos comandos, e a prática fica na Parte 2.
 
-Alguns valores **mudam a cada execução**: o identificador numérico do arquivo (`relfilenode`), os *LSNs* no início da página e, eventualmente, os números de transação (`xmin`/`xmax`). Os seus podem diferir ligeiramente dos do texto, e isso é esperado. Contagens de linhas, tamanhos de tuplas e deslocamentos (`lp_off` / `hex_off`), esses sim, devem bater.
+Alguns valores **mudam a cada execução**: o identificador numérico do arquivo (`relfilenode`), os *LSNs* no início da página, a data/hora dos arquivos e, eventualmente, os números de transação (`xmin`/`xmax`). Os seus podem diferir ligeiramente dos do texto, e isso é esperado. Contagens de linhas, tamanhos de tuplas, deslocamentos (`lp_off` / `hex_off`) e os campos legíveis (`cpf` e `nome`), esses sim, devem bater.
 
 Os comandos funcionam a partir de qualquer pasta. Algumas seções guardam o caminho do arquivo em uma variável (`$ARQUIVO`, `$ARQUIVO_TOAST`); se você abrir um novo terminal no meio do roteiro, rode de novo o bloco que define a variável.
 
-## 1. A base de dados
+---
 
-### 1.a. Database `ecommerce`
+# Parte 1 — Bancos de dados orientados a linha (revisão)
+
+## 1. Rowstore
+
+### 1.a. O banco relacional
+
+Um banco de dados **orientado a linha** (*row-oriented*, ou *rowstore*) é o tipo mais tradicional de banco de dados: os atributos (colunas) de um registro são organizados em linhas e **armazenados juntos**. É o arranjo dos bancos relacionais que dominam o mercado há décadas:
+
+<p align="center">
+  <img src="images/logos/oracle.svg" height="56" alt="Oracle">&nbsp;&nbsp;
+  <img src="images/logos/mysql.svg" height="56" alt="MySQL">&nbsp;&nbsp;
+  <img src="images/logos/postgresql.svg" height="56" alt="PostgreSQL">&nbsp;&nbsp;
+  <img src="images/logos/sqlserver.svg" height="56" alt="Microsoft SQL Server">
+</p>
+<p align="center"><sub>Oracle, MySQL, PostgreSQL e Microsoft SQL Server são marcas de seus respectivos titulares, usadas aqui apenas para identificar os produtos. Veja <a href="#marcas">Marcas</a>.</sub></p>
+
+No banco relacional, os dados vivem em **tabelas**. Cada **linha** é um registro, por exemplo um cliente, e cada **coluna** é um atributo desse registro, como nome, CPF ou renda. A **chave primária** identifica cada linha sem ambiguidade, e o **SQL** é a linguagem para consultar e alterar as tabelas. Cada alteração acontece dentro de uma **transação**, com as garantias ACID: ou tudo acontece, ou nada acontece.
+
+![A tabela ecommerce.cliente com sete clientes e oito colunas: id, nome, cpf, email, telefone, data_nasc, renda e uf; a linha do cliente 1001, Marivalda Kanamary, está destacada como um registro com todos os atributos; a coluna renda está destacada como um atributo de todos os clientes; as colunas id, cpf e nome, usadas no laboratório, estão em amarelo](diagramas/01a-tabela-cliente.svg)
+
+Guarde essa tabela: ela volta nas próximas seções. O laboratório da Parte 2 usa um recorte dela, só com as colunas `id`, `cpf` e `nome`.
+
+### 1.b. Onde a tabela mora
+
+"Tabela" é uma ideia do banco de dados. O sistema operacional não sabe o que é uma tabela, só sabe o que é um **arquivo**. E o disco não sabe o que é um arquivo, só sabe ler e gravar **blocos**. Entre a sua consulta SQL e os bytes no disco há uma descida de níveis:
+
+![Quem conversa com quem, da esquerda para a direita, em ícones: você pede à aplicação, no celular, o cliente 1001; a aplicação envia ao PostgreSQL o SELECT * FROM cliente WHERE id = 1001; o PostgreSQL pede ao sistema operacional, representado por uma engrenagem, a página 0 do arquivo base/16386/16387; o sistema operacional pede ao disco os 2 blocos dessa página; de volta, o disco entrega bytes, o sistema operacional entrega a página de 8 KB, o PostgreSQL entrega as linhas e a aplicação mostra a tela. Cada nível só entende a sua unidade: a aplicação fala em telas, o PostgreSQL em tabelas e páginas, o sistema operacional em arquivos, o disco em blocos](diagramas/01b1-quem-conversa-com-quem.svg)
+
+A mesma descida, olhando para a tabela:
+
+![A tabela descendo os níveis no PostgreSQL: a tabela public.cliente do banco ecommerce vira o arquivo /var/lib/postgresql/16/main/base/16386/16387; o arquivo é dividido em páginas de 8 KB alocadas sob demanda; dentro da página 0 (0x0000 até 0x2000), o cabeçalho de 24 bytes e os ponteiros de linha crescem do início para a direita, o espaço livre fica no meio, e as tuplas inteiras com id, cpf e nome lado a lado crescem do fim da página para trás; cada página corresponde a 2 blocos de 4 KB do sistema de arquivos](diagramas/01b2-descendo-os-niveis.svg)
+
+| Nível | Neste laboratório |
+|---|---|
+| **tabela** | `public.cliente` (no banco `ecommerce`) |
+| **arquivo** | `$PGDATA/base/<oid_do_banco>/<relfilenode>`: no PostgreSQL, cada tabela ganha um arquivo identificado por um número interno |
+| **página** | a unidade com que o PostgreSQL lê e grava: **8 KB** (8.192 bytes) |
+| **bloco** | a unidade do sistema de arquivos: **4 KB** (4.096 bytes) |
+
+A peça que define o rowstore está no meio da segunda imagem: **dentro da página, cada tupla fica inteira**, com todos os seus atributos lado a lado. Quem lê a página para buscar um cliente traz junto, de uma vez, todos os dados desse cliente.
+
+Três comandos mostram esses níveis no seu ambiente. Cada banco de dados do PostgreSQL é uma pasta numerada (pelo seu `oid`) dentro de `$PGDATA/base`:
+
+```sh
+# 1.b.1
+ls -1d "$PGDATA"/base/*/
+
+```
+
+```
+/var/lib/postgresql/16/main/base/1/
+/var/lib/postgresql/16/main/base/4/
+/var/lib/postgresql/16/main/base/5/
+```
+
+As pastas `1`, `4` e `5` são os bancos internos criados na inicialização (`template1`, `template0` e `postgres`). A pasta do banco `ecommerce`, que você cria na seção 2, vai aparecer aqui também com um número novo (por exemplo `16386`). O tamanho da página é definido no servidor:
+
+```sh
+# 1.b.2
+psql -c "SHOW block_size;"
+
+```
+
+```
+ block_size 
+------------
+ 8192
+(1 row)
+```
+
+São 8.192 bytes, ou seja, **8 KB**. Já o tamanho do bloco é do sistema de arquivos onde o PostgreSQL grava:
+
+```sh
+# 1.b.3
+stat -f -c 'tamanho do bloco: %S bytes' "$PGDATA"
+
+```
+
+```
+tamanho do bloco: 4096 bytes
+```
+
+Uma página de 8 KB ocupa, portanto, **2 blocos de 4 KB**.
+
+### 1.c. Linha × coluna
+
+Guardar o registro inteiro junto é ótimo quando a consulta quer o registro inteiro, e desperdiça leitura quando a consulta quer poucas colunas de muitos registros. Os **bancos colunares** (*column-oriented*, ou *columnstore*) fazem o arranjo inverso: guardam cada coluna separada, com os valores de todos os registros em sequência.
+
+Compare duas consultas sobre a mesma tabela `cliente`, gravada dos dois jeitos:
+
+![Consulta pontual, SELECT * FROM cliente WHERE id = 1002: uma linha, todas as colunas. No rowstore, os quatro registros estão gravados inteiros, um depois do outro, e a consulta lê só o registro 1002, com os bytes juntos. No colunar, cada coluna está num arquivo, id.dat, nome.dat, renda.dat e uf.dat, e a consulta monta a linha buscando um valor em cada um](diagramas/01c1-consulta-pontual.svg)
+
+![Consulta analítica, SELECT uf, avg(renda) FROM cliente GROUP BY uf: todas as linhas, duas colunas. No rowstore, a consulta lê todos os registros inteiros, inclusive id e nome, que não usa. No colunar, lê só os arquivos renda.dat e uf.dat](diagramas/01c2-consulta-analitica.svg)
+
+| Consulta | Rowstore | Colunar |
+|---|---|---|
+| `SELECT * FROM cliente WHERE id = 1002`: um registro, todas as colunas | lê um registro só, com os bytes juntos | busca um valor em cada coluna e monta a linha |
+| `SELECT uf, avg(renda) FROM cliente GROUP BY uf`: todos os registros, duas colunas | lê todos os registros inteiros, inclusive as colunas que não usa | lê só as duas colunas |
+
+Com 7 clientes a diferença é invisível. Com 100 milhões de clientes e 30 colunas de tamanho parecido, a segunda consulta lê, no rowstore, cerca de 15 vezes mais bytes do que precisa: 30 colunas para usar 2. Os bancos colunares ainda comprimem muito melhor, porque valores da mesma coluna se parecem entre si: a coluna `uf` é uma sequência de `SP`, `RJ`, `MG`…
+
+O arranjo colunar é o assunto do laboratório [clickhouse-columnstore-demo](https://github.com/labzinho/clickhouse-columnstore-demo). E não confunda colunar com **wide-column**, o modelo do Cassandra, que apesar do nome guarda linhas: veja o laboratório [cassandra-widecolumn-demo](https://github.com/labzinho/cassandra-widecolumn-demo).
+
+### 1.d. Quem são e onde se aplicam
+
+Os bancos relacionais, todos orientados a linha, ocupam o topo do [ranking de popularidade do DB-Engines](https://db-engines.com/en/ranking) há anos. A tabela mostra a pontuação dos quatro primeiros em cinco momentos:
+
+| DBMS | jul/2023 | nov/2024 | set/2025 | mai/2026 | nov/2026 |
+|---|---:|---:|---:|---:|---:|
+| Oracle | 1256 | 1317 | 1171 | 1143 | 1096 |
+| MySQL | 1150 | 1018 | 892 | 856 | 823 |
+| Microsoft SQL Server | 922 | 800 | 717 | 701 | 694 |
+| PostgreSQL | 618 | 654 | 657 | 683 | 690 |
+
+Os quatro mantêm as quatro primeiras posições em todas as medições, mas as trajetórias diferem: o MySQL perdeu cerca de 28% da pontuação desde 2023, enquanto o PostgreSQL subiu e, em novembro de 2026, ficou a 4 pontos do SQL Server. Logo abaixo, Snowflake (6º) e Databricks (7º), plataformas analíticas, estão entre os dez primeiros.
+
+> A pontuação mede **popularidade**: menções na web, buscas, discussões técnicas, vagas de emprego e perfis profissionais ([método](https://db-engines.com/en/ranking_definition)). Não mede número de instalações nem participação de mercado. Os valores mudam todo mês; consulte o ranking atualizado no link.
+
+O que explica esse topo é o tipo de trabalho que quase todo sistema tem: **OLTP** (*online transaction processing*), o processamento transacional.
+
+![Dois padrões de acesso. OLTP, o terreno do rowstore: muitos usuários fazem INSERT, UPDATE e SELECT por chave, cada um tocando poucas linhas inteiras; operações pequenas, leitura e escrita o tempo todo, resposta em milissegundos e transação ACID; exemplos: carrinho e pedidos, cadastro, core bancário, ERP. OLAP, o terreno do colunar: poucos analistas fazem consultas enormes, como SELECT uf, avg(renda) GROUP BY uf, que tocam poucas colunas de todas as linhas; quase só leitura, resposta em segundos ou minutos, agregações; exemplos: BI, dashboards, relatórios, ciência de dados](diagramas/01d-oltp-x-olap.svg)
+
+| Caso de uso | Por que o rowstore se encaixa |
+|---|---|
+| **Pedidos e carrinho** de um e-commerce | cada operação lê ou grava um pedido inteiro, dentro de uma transação |
+| **Cadastro** de clientes, produtos, contas | consulta e alteração pontual, pela chave |
+| **Core bancário e pagamentos** | muitas transações simultâneas, com garantia ACID |
+| **ERP e CRM** | muitas tabelas relacionadas, `JOIN` e integridade referencial |
+| **Backend de aplicações web** | o padrão de acesso típico: ler e gravar poucas linhas por requisição |
+
+O rowstore é a escolha errada quando a carga é **analítica**: relatórios e painéis que varrem milhões de linhas e poucas colunas. Nesse caso, um banco colunar ou um data lake em Parquet lê uma fração dos bytes. O mesmo vale para séries temporais em volume muito alto (veja o laboratório [influxdb-timeseries-demo](https://github.com/labzinho/influxdb-timeseries-demo)) e para leitura em escala global, distribuída em muitos servidores (o caso do Cassandra).
+
+### 1.e. Na arquitetura
+
+Na prática, os dois mundos convivem. O banco orientado a linha é a **fonte da verdade** das transações, e uma cópia dos dados segue para os sistemas analíticos:
+
+![As aplicações, uma loja online, um app e um ERP, leem e gravam linha a linha num MySQL ou PostgreSQL, o rowstore OLTP, fonte da verdade das transações; um processo de CDC ou ETL copia as mudanças, em lote ou em tempo real, para o lado analítico e colunar, um data lake com Parquet e Iceberg ou um ClickHouse ou DuckDB, que alimenta BI, dashboards e ciência de dados; o mesmo processo pode alimentar um Cassandra, que serve leitura em escala para o app](diagramas/01e-arquitetura.svg)
+
+- **CDC** (*change data capture*) captura cada mudança do banco transacional e a entrega a outros sistemas, quase em tempo real.
+- **ETL** (*extract, transform, load*) faz o mesmo em lote, por exemplo uma vez por noite.
+- Do outro lado, os dados ganham o formato que a análise precisa: colunas, em Parquet ou num banco colunar. Esse é o assunto dos laboratórios [iceberg-tableformat-demo](https://github.com/labzinho/iceberg-tableformat-demo) e [clickhouse-columnstore-demo](https://github.com/labzinho/clickhouse-columnstore-demo).
+
+Na Parte 2 você desce até o nível mais baixo das imagens da seção 1.b: cria a tabela `cliente`, insere, atualiza e apaga registros, encontra cada tupla no arquivo físico byte a byte, e depois investiga por dentro a página de 8 KB, o MVCC, o `VACUUM` e o `TOAST`.
+
+---
+
+# Parte 2 — O registro no disco
+
+## 2. A base de dados
+
+### 2.a. Database `ecommerce`
 
 Criando a base de dados *ecommerce*:
 ```sh
-# 1.a.1
+# 2.a.1
 psql -c "CREATE DATABASE ecommerce;"
 
 ```
 
-### 1.b. Tabela `cliente`
+### 2.b. Tabela `cliente`
 
 Criando a tabela *cliente*:
 ```sh
-# 1.b.1
+# 2.b.1
 psql -d ecommerce -c \
 "CREATE TABLE cliente(
     id int PRIMARY KEY,
@@ -99,7 +299,7 @@ psql -d ecommerce -c \
 
 Verificando se deu certo:
 ```sh
-# 1.b.2
+# 2.b.2
 psql -d ecommerce -c "\d cliente"
 ```
 
@@ -115,11 +315,29 @@ Indexes:
     "cliente_pkey" PRIMARY KEY, btree (id)
 ```
 
-## 2. Operações em linhas (ou registros)
+#### O arquivo da tabela
 
-### 2.a. 1o. Insert
+A tabela ganhou um arquivo físico dentro de `$PGDATA/base/<oid_do_banco>/`, como na segunda imagem da seção 1.b. Diferente do MySQL, o PostgreSQL nomeia esse arquivo por um número interno (`relfilenode`), não pelo nome da tabela. Vamos guardar o caminho na variável `ARQUIVO` e checar o tamanho inicial:
+
 ```sh
-# 2.a.1
+# 2.b.3
+ARQUIVO="$PGDATA/$(psql -d ecommerce -tAc "SELECT pg_relation_filepath('cliente');")"
+ls -l "$ARQUIVO"
+
+```
+
+Output esperado (os números no final e a data podem variar):
+```
+-rw-r----- 1 postgres postgres 0 Nov  2 21:50 /var/lib/postgresql/16/main/base/16386/16387
+```
+
+O arquivo nasce com **0 bytes**: o PostgreSQL só aloca a primeira página de 8 KB quando o primeiro registro é inserido.
+
+## 3. Operações em linhas (ou registros)
+
+### 3.a. 1o. Insert
+```sh
+# 3.a.1
 psql -d ecommerce -c \
 "INSERT INTO cliente(id, cpf, nome)
 VALUES (10, '11111111111', 'marcelo barbosa');"
@@ -128,7 +346,7 @@ VALUES (10, '11111111111', 'marcelo barbosa');"
 
 Verificando:
 ```sh
-# 2.a.2
+# 3.a.2
 psql -d ecommerce -c \
 "SELECT * FROM cliente;"
 ```
@@ -141,11 +359,11 @@ Output:
 (1 row)
 ```
 
-### 2.b. O arquivo de dados
+### 3.b. O arquivo de dados
 
-Diferente de bancos que nomeiam os arquivos com o próprio nome da tabela, o PostgreSQL organiza os arquivos físicos dentro do diretório `$PGDATA/base/<oid_do_banco>/<relfilenode>`. Para descobrir o caminho exato do arquivo da tabela `cliente` e guardá-lo na variável `ARQUIVO`, execute:
+Como vimos na seção 2.b, o arquivo físico da tabela fica em `$PGDATA/base/<oid_do_banco>/<relfilenode>`. Para garantir que o caminho esteja salvo na variável `ARQUIVO` (útil caso tenha aberto um novo terminal), execute:
 ```sh
-# 2.b.1
+# 3.b.1
 ARQUIVO="$PGDATA/$(psql -d ecommerce -tAc "SELECT pg_relation_filepath('cliente');")"
 echo "$ARQUIVO"
 
@@ -158,7 +376,7 @@ Output esperado (os números no final podem variar):
 
 Olhando o arquivo logo depois do `INSERT`:
 ```sh
-# 2.b.2
+# 3.b.2
 ls -l "$ARQUIVO"
 hd -C "$ARQUIVO"
 
@@ -176,9 +394,11 @@ O arquivo já tem 8 KB (`8192` bytes, o tamanho de uma página do PostgreSQL), m
 
 O `INSERT` não grava direto no arquivo da tabela. Ele altera a página em memória (`shared_buffers`) e registra a alteração no **WAL** (*write-ahead log*), o log que permite refazer as alterações se o servidor cair. A página alterada só é copiada para o arquivo da tabela num **checkpoint**. Por padrão, o PostgreSQL faz um checkpoint a cada 5 minutos (`checkpoint_timeout`) ou quando o WAL acumulado se aproxima de 1 GB (`max_wal_size`), conforme a documentação ([WAL Configuration](https://www.postgresql.org/docs/16/wal-configuration.html)). Neste laboratório, o `checkpoint_timeout` foi aumentado para 1 dia, para que o checkpoint aconteça só quando você pedir.
 
+![Por que o arquivo aparece zerado logo após o INSERT: o INSERT altera a página 0 em memória (shared_buffers) e grava a mudança no log WAL (pg_wal) para durabilidade, enquanto o arquivo da tabela continua com 8.192 bytes zerados; somente quando o CHECKPOINT é executado a página suja é copiada de shared_buffers para o arquivo físico da tabela em disco](diagramas/03b1-memoria-wal-checkpoint.svg)
+
 Forçando o checkpoint:
 ```sh
-# 2.b.3
+# 3.b.3
 psql -d ecommerce -c "CHECKPOINT;"
 
 ```
@@ -190,7 +410,7 @@ CHECKPOINT
 
 Agora sim, verificando o conteúdo do arquivo da tabela `cliente`:
 ```sh
-# 2.b.4
+# 3.b.4
 cat "$ARQUIVO"
 
 ```
@@ -207,7 +427,7 @@ Agora via utilitário `hexdump`:
 > No PostgreSQL, o arquivo é dividido em páginas de **8 KB** (`0x2000` = 8192 bytes): o cabeçalho e os ponteiros de linha ficam no início da página (`00000000`), enquanto os registros (tuplas) são gravados **do fim da página (`00002000`) para trás**. Observe como os campos `id` (`0a 00 00 00` = 10), `cpf` e `nome` aparecem **lado a lado**, em sequência — essa é a essência do armazenamento em linha.
 
 ```sh
-# 2.b.5
+# 3.b.5
 hd -C "$ARQUIVO"
 
 ```
@@ -227,7 +447,7 @@ Output:
 
 Agora via utilitário `grep`:
 ```sh
-# 2.b.6
+# 3.b.6
 grep --text barbosa "$ARQUIVO"
 
 ```
@@ -237,12 +457,22 @@ Output:
 11111111111!marcelo barbosa
 ```
 
+#### A tupla, byte a byte
 
-### 2.c. 2o. Insert
+O hexdump da seção 3.b.5 mostra mais do que `cpf` e `nome` lado a lado. Antes das colunas da tabela, o PostgreSQL grava um cabeçalho fixo de 24 bytes em toda tupla:
+
+![A primeira tupla da tabela cliente, byte a byte. Acima, a saída do hd -C a partir do offset 0x1fc8. No meio, os 24 bytes do cabeçalho HeapTupleHeaderData: de 02 00 00 para t_xmin = 734, a transação que inseriu; 00 00 00 00 para t_xmax = 0, tupla ativa; 00 00 00 00 para t_cid; 00 00 00 00 01 00 para t_ctid = (0,1); 03 00 e 02 09 para infomask com 3 colunas e flags MVCC; 18 00 para t_hoff = 24 bytes mais 1 byte de alinhamento. Abaixo, as colunas na ordem do CREATE TABLE: 0a 00 00 00 para id = 10 em int4 little-endian; byte 19 de tamanho varlena seguido dos 11 bytes de cpf; byte 21 de tamanho varlena seguido dos 15 bytes de nome](diagramas/03b2-tupla-byte-a-byte.svg)
+
+- **Os primeiros 24 bytes** formam o cabeçalho (`HeapTupleHeaderData`): identificam a transação que criou a tupla (`t_xmin`), a que a excluiu ou substituiu (`t_xmax`), o endereço físico (`t_ctid`), flags de visibilidade e o deslocamento onde os dados começam (`t_hoff = 0x18 = 24`).
+- **A partir de `0x1fe0`** vêm as colunas da tabela, lado a lado, na mesma ordem do `CREATE TABLE`: `id` (4 bytes em *little-endian*), `cpf` e `nome`.
+- **Antes de cada texto curto**, o PostgreSQL grava 1 byte de cabeçalho (*varlena*) codificando o tamanho total do campo (`0x19` → 12 bytes = 1 + 11 de `cpf`; `0x21` → 16 bytes = 1 + 15 de `nome`).
+
+
+### 3.c. 2o. Insert
 
 Daqui em diante, os comandos de escrita do roteiro terminam com `-c "CHECKPOINT;"`. O `psql` executa cada `-c` em sequência, cada um na sua própria transação: primeiro a alteração é confirmada, depois o checkpoint leva a página para o arquivo.
 ```sh
-# 2.c.1
+# 3.c.1
 psql -d ecommerce -c \
 "INSERT INTO cliente(id, cpf, nome)
 VALUES (11, '22222222222', 'Juscelino Kubitschek');" -c "CHECKPOINT;"
@@ -250,7 +480,7 @@ VALUES (11, '22222222222', 'Juscelino Kubitschek');" -c "CHECKPOINT;"
 
 Checando:
 ```sh
-# 2.c.2
+# 3.c.2
 psql -d ecommerce -c \
 "SELECT * FROM cliente;"
 ```
@@ -268,7 +498,7 @@ Verificando o arquivo de dados:
 
 ##### `cat`
 ```sh
-# 2.c.3
+# 3.c.3
 cat "$ARQUIVO"
 ```
 
@@ -281,7 +511,7 @@ Output:
 
 ##### `hexdump`
 ```sh
-# 2.c.4
+# 3.c.4
 hd -C "$ARQUIVO"
 
 ```
@@ -307,7 +537,7 @@ Output:
 
 ##### `grep`
 ```sh
-# 2.c.5
+# 3.c.5
 grep --text Juscelino "$ARQUIVO"
 
 ```
@@ -318,9 +548,9 @@ Output:
            22222222222+Juscelino Kubitschek�
 ```
 
-### 2.d. Insert em lote
+### 3.d. Insert em lote
 ```sh
-# 2.d.1
+# 3.d.1
 psql -d ecommerce -c \
 "INSERT INTO cliente (id, cpf, nome) VALUES (1001, '98753936060', 'MARIVALDA KANAMARY');
 INSERT INTO cliente (id, cpf, nome) VALUES (1002, '12455426050', 'JUCILENE MOREIRA CRUZ');
@@ -333,7 +563,7 @@ INSERT INTO cliente (id, cpf, nome) VALUES (1007, '19052330000', 'LUCILIA ROSA L
 
 Verificando se os inserts ocorreram como esperado:
 ```sh
-# 2.d.2
+# 3.d.2
 psql -d ecommerce -c \
 "SELECT * FROM cliente;"
 ```
@@ -356,7 +586,7 @@ Output esperado:
 
 ##### `cat`
 ```sh
-# 2.d.3
+# 3.d.3
 cat "$ARQUIVO"
 ```
 
@@ -369,7 +599,7 @@ Output:
 
 ##### `hexdump`
 ```sh
-# 2.d.4
+# 3.d.4
 hd -C "$ARQUIVO"
 
 ```
@@ -424,7 +654,7 @@ Output:
 
 ##### `grep`
 ```sh
-# 2.d.5
+# 3.d.5
 grep --text MARIVALDA "$ARQUIVO"
 ```
 
@@ -434,18 +664,18 @@ Output:
                                                                                                                                                                                                                                                                                                 22222222222+Juscelino Kubitschek�
 ```
 
-### 2.e. Delete
+### 3.e. Delete
 
 Removendo o registro 11 (Juscelino Kubitschek):
 ```sh
-# 2.e.1
+# 3.e.1
 psql -d ecommerce -c \
 "DELETE FROM cliente WHERE id = 11;" -c "CHECKPOINT;"
 ```
 
 Checando:
 ```sh
-# 2.e.2
+# 3.e.2
 psql -d ecommerce -c "SELECT * FROM cliente;"
 ```
 
@@ -466,7 +696,7 @@ Output:
 
 ##### `cat`
 ```sh
-# 2.e.3
+# 3.e.3
 cat "$ARQUIVO"
 
 ```
@@ -480,7 +710,7 @@ Output:
 
 ##### `hexdump`
 ```sh
-# 2.e.4
+# 3.e.4
 hd -C "$ARQUIVO"
 
 ```
@@ -535,7 +765,7 @@ Output:
 
 ##### `grep`
 ```sh
-# 2.e.5
+# 3.e.5
 grep --text Juscelino "$ARQUIVO"
 
 ```
@@ -548,9 +778,11 @@ Output:
 
 > Perceba que, embora o registro tenha sido removido logicamente (não aparece mais no `SELECT`), os dados de `"Juscelino Kubitschek"` **ainda estão presentes no arquivo físico** (em `00001fa0`). Com o controle de concorrência multiversão (**MVCC**), o PostgreSQL apenas preenche o identificador da transação que excluiu a tupla (`xmax` no cabeçalho em `00001f8c`: `e1 02 00 00`), sem apagar os bytes do disco imediatamente.
 
-### 2.f. Update
+![DELETE no PostgreSQL: MVCC preenche xmax, sem apagar os bytes. Antes, as tuplas (0,1) a (0,9) têm xmax = 0. Depois do DELETE do id 11, apenas a tupla (0,2) de Juscelino Kubitschek recebe t_xmax = 737 (e1 02 00 00 em 0x1f8c), tornando-se uma tupla morta invisível ao SELECT, enquanto os bytes do cpf e do nome continuam intactos no disco até a execução de VACUUM](diagramas/03e-delete-mvcc.svg)
+
+### 3.f. Update
 ```sh
-# 2.f.1
+# 3.f.1
 psql -d ecommerce -c \
 "UPDATE cliente SET nome='MARI K.' WHERE id = 1001;" -c "CHECKPOINT;"
 
@@ -558,7 +790,7 @@ psql -d ecommerce -c \
 
 Checando:
 ```sh
-# 2.f.2
+# 3.f.2
 psql -d ecommerce -c \
 "SELECT * FROM cliente WHERE id = 1001;"
 
@@ -575,7 +807,7 @@ Output:
 
 ##### `cat`
 ```sh
-# 2.f.3
+# 3.f.3
 cat "$ARQUIVO"
 ```
 
@@ -590,7 +822,7 @@ Output:
 
 ##### `hexdump`
 ```sh
-# 2.f.4
+# 3.f.4
 hd -C "$ARQUIVO"
 
 ```
@@ -648,7 +880,7 @@ Output:
 
 ##### `grep`
 ```sh
-# 2.f.5
+# 3.f.5
 grep --text MARI "$ARQUIVO"
 ```
 
@@ -661,16 +893,18 @@ Output:
 
 > Perceba uma diferença fundamental do PostgreSQL (MVCC): mesmo reduzindo o tamanho do nome (`'MARIVALDA KANAMARY'` para `'MARI K.'`), o banco **não sobrescreve a tupla no lugar**. Um `UPDATE` no PostgreSQL equivale a marcar a versão antiga como obsoleta (em `00001f60` continua `98753936060'MARIVALDA KANAMARY`) e gravar uma **nova tupla** completa (em `00001d98` surge `98753936060.MARI K.`).
 
-### 2.g. 2o. Update
+![UPDATE no PostgreSQL: sempre grava uma nova tupla. Mesmo diminuindo o nome de MARIVALDA KANAMARY (18 bytes) para MARI K. (7 bytes), o PostgreSQL não sobrescreve no lugar: marca a tupla antiga (0,3) em 0x1f48 com xmax = 738 e ctid apontando para (0,10), e grava uma nova tupla completa em (0,10) no offset 0x1d80 com xmin = 738 e xmax = 0](diagramas/03f-update-nova-tupla.svg)
+
+### 3.g. 2o. Update
 ```sh
-# 2.g.1
+# 3.g.1
 psql -d ecommerce -c \
 "UPDATE cliente SET nome='MARIVALDA DE ALCÂNTARA FRANCISCO ANTÔNIO JOÃO CARLOS XAVIER DE PAULA MIGUEL RAFAEL JOAQUIM JOSÉ GONZAGA PASCOAL CIPRIANO SERAFIM DE BRAGANÇA E BOURBON KANAMARY' WHERE id = 1001;" -c "CHECKPOINT;"
 ```
 
 Checando:
 ```sh
-# 2.g.2
+# 3.g.2
 psql -d ecommerce -c "SELECT * FROM cliente WHERE id = 1001;"
 
 ```
@@ -685,7 +919,7 @@ Output:
 
 ##### `cat`
 ```sh
-# 2.g.3
+# 3.g.3
 cat "$ARQUIVO"
 ```
 
@@ -701,7 +935,7 @@ Output:
 
 ##### `hexdump`
 ```sh
-# 2.g.4
+# 3.g.4
 hd -C "$ARQUIVO"
 ```
 
@@ -772,7 +1006,7 @@ Output:
 
 ##### `grep`
 ```sh
-# 2.g.5
+# 3.g.5
 grep --text MARI "$ARQUIVO"
 ```
 
@@ -788,11 +1022,11 @@ Output:
 > Perceba agora que as **três versões** do registro `1001` coexistem fisicamente na página de 8 KB: a original (`MARIVALDA KANAMARY` em `00001f60`), a primeira atualização (`MARI K.` em `00001d98`) e a segunda atualização (`MARIVALDA DE ALCÂNTARA...` em `00001cc8`). As versões antigas (tuplas mortas) permanecem no arquivo até que uma rotina de limpeza (`VACUUM`) libere o espaço para reutilização.
 
 
-## 3. Por dentro da página e do MVCC
+## 4. Por dentro da página e do MVCC
 
 Até aqui inspecionamos os bytes brutos do arquivo em disco. Agora vamos usar os recursos nativos do PostgreSQL para decodificar o cabeçalho de cada linha, os ponteiros da página de 8 KB, a reciclagem de espaço (`VACUUM`) e o armazenamento de atributos grandes (`TOAST`).
 
-### 3.a. Colunas ocultas de sistema (`ctid`, `xmin` e `xmax`)
+### 4.a. Colunas ocultas de sistema (`ctid`, `xmin` e `xmax`)
 
 Toda tabela no PostgreSQL possui colunas ocultas de sistema que revelam o endereçamento físico e o controle de concorrência multiversão (**MVCC**) de cada linha visível:
 - **`ctid`:** endereço físico da tupla no formato `(bloco, item)`. O bloco `0` é a primeira página de 8 KB do arquivo, e `item` é o índice do ponteiro de linha (*line pointer*) dentro dessa página.
@@ -801,7 +1035,7 @@ Toda tabela no PostgreSQL possui colunas ocultas de sistema que revelam o endere
 
 Consultando as colunas de sistema da tabela `cliente`:
 ```sh
-# 3.a.1
+# 4.a.1
 psql -d ecommerce -c \
 "SELECT ctid, xmin, xmax, id, cpf, left(nome, 25) AS nome FROM cliente;"
 ```
@@ -822,20 +1056,20 @@ Output esperado:
 ```
 
 > Observe os saltos na coluna `ctid`:
-> - O item **`(0,2)`** sumiu do `SELECT` (era `id = 11`, Juscelino Kubitschek, excluído em `2.e`).
+> - O item **`(0,2)`** sumiu do `SELECT` (era `id = 11`, Juscelino Kubitschek, excluído em `3.e`).
 > - Os itens **`(0,3)`** e **`(0,10)`** também não aparecem (eram a 1ª e a 2ª versão de `id = 1001`), enquanto a versão atual de `id = 1001` mora agora em **`(0,11)`** com `xmin = 739`.
 
-### 3.b. Anatomia da página de 8 KB com `pageinspect`
+### 4.b. Anatomia da página de 8 KB com `pageinspect`
 
 Um `SELECT` comum filtra apenas as tuplas visíveis. Para enxergar **todos os 11 itens** gravados na página `0` (incluindo as tuplas mortas) e conectar cada um ao endereço visto no `hexdump`, habilitamos a extensão oficial `pageinspect`:
 ```sh
-# 3.b.1
+# 4.b.1
 psql -d ecommerce -c "CREATE EXTENSION pageinspect;"
 ```
 
 Primeiro, inspecionamos o cabeçalho da página `0` (`page_header`):
 ```sh
-# 3.b.2
+# 4.b.2
 psql -d ecommerce -c \
 "SELECT lsn, lower, upper, special, pagesize
  FROM page_header(get_raw_page('cliente', 0));"
@@ -849,14 +1083,14 @@ Output:
 (1 row)
 ```
 
-> Compare esses números com a primeira linha do `hd -C "$ARQUIVO"` em `2.g.4` (`00000000 ... 44 00 b0 1c`):
+> Compare esses números com a primeira linha do `hd -C "$ARQUIVO"` em `3.g.4` (`00000000 ... 44 00 b0 1c`):
 > - **`lower = 68`** (`0x0044` em hexadecimal): onde termina o vetor de ponteiros de linha no início da página (24 bytes de cabeçalho + 11 ponteiros de 4 bytes = 68 bytes).
 > - **`upper = 7344`** (`0x1cb0` em hexadecimal): onde começa a última tupla gravada no fundo da página (`00001cb0` no `hexdump`).
 > - O intervalo entre `68` e `7344` (`7276` bytes preenchidos com `00`) é o espaço livre da página.
 
 Agora listamos todos os 11 itens da página (`heap_page_items`), convertendo o deslocamento `lp_off` para hexadecimal (`hex_off`):
 ```sh
-# 3.b.3
+# 4.b.3
 psql -d ecommerce -c \
 "SELECT lp, lp_off, to_hex(lp_off::int) AS hex_off, lp_flags, lp_len, t_xmin, t_xmax, t_ctid
  FROM heap_page_items(get_raw_page('cliente', 0));"
@@ -888,17 +1122,19 @@ Output:
 >    - A 2ª versão (`MARI K.`) em **`(0,10)`** (`hex_off = 1d80`) recebeu `t_xmax = 739` e seu `t_ctid` passou a apontar para **`(0,11)`**.
 >    - A 3ª versão em **`(0,11)`** (`hex_off = 1cb0`) tem `t_xmax = 0` (ativa) e aponta para si mesma (`(0,11)`). Como a chave primária (`id = 1001`) não mudou e as novas versões couberam na mesma página, o PostgreSQL realizou atualizações **HOT (*Heap-Only Tuple*)**, encadeando as versões dentro da própria página sem precisar criar entradas extras no índice primário.
 
-### 3.c. Limpeza de tuplas mortas: `VACUUM` padrão
+![Anatomia da página 0 de 8 KB vista com pageinspect após 1 DELETE e 2 UPDATEs em id = 1001. No topo, o PageHeader de 24 bytes seguido de 11 line pointers (lower = 68), 7.276 bytes de espaço livre e 848 bytes de tuplas crescendo do fim (0x2000) até upper = 7344 (0x1cb0). Abaixo, o índice primário cliente_pkey aponta apenas para (0,3), de onde o PostgreSQL segue a cadeia HOT (0,3) -> (0,10) -> (0,11) até a versão ativa de 208 bytes](diagramas/04b-anatomia-pagina-hot.svg)
+
+### 4.c. Limpeza de tuplas mortas: `VACUUM` padrão
 
 Como o PostgreSQL recupera o espaço ocupado pelas tuplas mortas `(0,2)`, `(0,3)` e `(0,10)`? Existem duas formas com comportamentos físicos bem diferentes no disco. Vamos começar pelo `VACUUM` padrão (online, dentro da própria página):
 ```sh
-# 3.c.1
+# 4.c.1
 psql -d ecommerce -c "VACUUM cliente;" -c "CHECKPOINT;"
 ```
 
 Verificando o cabeçalho e os itens da página `0` após o `VACUUM`:
 ```sh
-# 3.c.2
+# 4.c.2
 psql -d ecommerce -c \
 "SELECT lsn, lower, upper, special, pagesize
  FROM page_header(get_raw_page('cliente', 0));"
@@ -937,7 +1173,7 @@ Output:
 
 Confirmando com `grep` que os bytes das tuplas mortas foram eliminados na desfragmentação da página:
 ```sh
-# 3.c.3
+# 4.c.3
 grep --text Juscelino "$ARQUIVO" || echo "Juscelino removido da pagina"
 grep --text "MARI K." "$ARQUIVO" || echo "MARI K. removido da pagina"
 ```
@@ -948,17 +1184,19 @@ Juscelino removido da pagina
 MARI K. removido da pagina
 ```
 
-### 3.d. Reescrita física: `VACUUM FULL`
+![VACUUM padrão: limpeza online dentro da mesma página no arquivo base/16386/16387. Os line pointers lp 2 e lp 10 tornam-se LP_UNUSED, lp 3 vira LP_REDIRECT apontando diretamente para lp 11 porque o índice PK ainda referencia (0,3), e as tuplas vivas são compactadas em direção a 0x2000, elevando upper de 7344 para 7520 e recuperando 176 bytes livres](diagramas/04c-vacuum-padrao.svg)
+
+### 4.d. Reescrita física: `VACUUM FULL`
 
 O `VACUUM` padrão organiza o espaço interno das páginas para reutilização pelo próprio banco, mas mantém os ponteiros redirecionados (`lp = 3`) e não devolve páginas vazias do meio da tabela ao sistema operacional. Já o **`VACUUM FULL`** reescreve a tabela inteira do zero em um **novo arquivo físico**:
 ```sh
-# 3.d.1
+# 4.d.1
 psql -d ecommerce -c "VACUUM FULL cliente;"
 ```
 
 Desta vez, sem `CHECKPOINT`. Veja o que aconteceu com o arquivo antigo, cujo caminho está guardado em `$ARQUIVO`:
 ```sh
-# 3.d.2
+# 4.d.2
 ls -l "$ARQUIVO"
 ```
 
@@ -969,7 +1207,7 @@ Output:
 
 O arquivo antigo foi esvaziado (`0` bytes), mas continua no disco: o PostgreSQL só o apaga no próximo checkpoint, para que o mesmo número de arquivo (`relfilenode`) não seja reaproveitado por outra tabela antes disso (comentário da função `mdunlink` no código-fonte, [`md.c`](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/storage/smgr/md.c)). Forçando o checkpoint:
 ```sh
-# 3.d.3
+# 4.d.3
 psql -d ecommerce -c "CHECKPOINT;"
 ls -l "$ARQUIVO" || true
 ```
@@ -982,7 +1220,7 @@ ls: cannot access '/var/lib/postgresql/16/main/base/16386/16387': No such file o
 
 O arquivo antigo deixou de existir! Atualize a variável `ARQUIVO` com o novo caminho físico da tabela e inspecione os itens da nova página:
 ```sh
-# 3.d.4
+# 4.d.4
 ARQUIVO="$PGDATA/$(psql -d ecommerce -tAc "SELECT pg_relation_filepath('cliente');")"
 echo "$ARQUIVO"
 psql -d ecommerce -c \
@@ -1008,13 +1246,15 @@ Output:
 
 > No novo arquivo (`16439`), restaram apenas os **8 registros ativos** renumerados sequencialmente de `(0,1)` a `(0,8)`, sem lacunas nem redirecionamentos.
 
-### 3.e. TOAST: compressão inline na própria página
+![VACUUM FULL: reescrita física em um novo arquivo. O arquivo antigo base/16386/16387 com 11 ponteiros é esvaziado para 0 bytes e removido no próximo CHECKPOINT, enquanto apenas as 8 tuplas vivas são copiadas para o novo arquivo base/16386/16439 com ponteiros sequenciais (0,1) a (0,8), sem lacunas nem LP_REDIRECT, atualizando pg_class.relfilenode e reconstruindo o índice PK](diagramas/04d-vacuum-full.svg)
+
+### 4.e. TOAST: compressão inline na própria página
 
 O PostgreSQL não permite que uma única tupla atravesse a fronteira de uma página de **8 KB**. Quando uma tupla ultrapassa cerca de **2 KB**, entra em ação o mecanismo **TOAST (*The Oversized-Attribute Storage Technique*)**, que primeiro tenta comprimir o atributo para mantê-lo na página principal.
 
 Vamos inserir o cliente `2001` cujo `nome` é a string `'POSTGRESQL_ROWSTORE_'` (20 bytes) repetida 150 vezes (**3.000 bytes** lógicos):
 ```sh
-# 3.e.1
+# 4.e.1
 psql -d ecommerce -c \
 "INSERT INTO cliente (id, cpf, nome)
  VALUES (2001, '88888888888', repeat('POSTGRESQL_ROWSTORE_', 150));" -c "CHECKPOINT;"
@@ -1022,7 +1262,7 @@ psql -d ecommerce -c \
 
 Comparando o tamanho lógico da string (`length`) com os bytes efetivamente ocupados no disco (`pg_column_size`):
 ```sh
-# 3.e.2
+# 4.e.2
 psql -d ecommerce -c \
 "SELECT id, cpf, length(nome) AS bytes_logicos, pg_column_size(nome) AS bytes_fisicos
  FROM cliente WHERE id = 2001;"
@@ -1038,7 +1278,7 @@ Output:
 
 Verificando no `hexdump` como os 3.000 bytes foram gravados em apenas **65 bytes** na página principal (`00001d18` a `00001d58`):
 ```sh
-# 3.e.3
+# 4.e.3
 hd -C "$ARQUIVO" | head -n 20
 ```
 
@@ -1068,13 +1308,13 @@ Output:
 
 > Observe nas linhas `00001d20` a `00001d50`: o compressor `pglz` do PostgreSQL gravou o padrão `POSTGRESQL_ROWSTORE_` **apenas uma vez** seguido de referências curtas de repetição (`0f 14 ff ...`), mantendo a linha inteira dentro da página de 8 KB.
 
-### 3.f. TOAST: armazenamento externo em `pg_toast`
+### 4.f. TOAST: armazenamento externo em `pg_toast`
 
 Se mesmo após a tentativa de compressão o atributo continuar grande, o PostgreSQL move o conteúdo para uma tabela auxiliar (`pg_toast`) dividida em fatias (*chunks*) de ~2 KB, deixando apenas um ponteiro de **18 bytes** na linha original.
 
 Vamos inserir o cliente `2002` com **10.263 bytes** de hashes MD5 concatenados (dados de alta entropia que não comprimem e são maiores que uma página inteira de 8 KB):
 ```sh
-# 3.f.1
+# 4.f.1
 psql -d ecommerce -c \
 "INSERT INTO cliente (id, cpf, nome)
  SELECT 2002, '99999999999',
@@ -1084,7 +1324,7 @@ psql -d ecommerce -c \
 
 Veja o tamanho da tupla `lp = 10` (`id = 2002`) na página principal da tabela `cliente`:
 ```sh
-# 3.f.2
+# 4.f.2
 psql -d ecommerce -c \
 "SELECT lp, lp_off, to_hex(lp_off::int) AS hex_off, lp_len, t_xmin, t_ctid
  FROM heap_page_items(get_raw_page('cliente', 0))
@@ -1104,7 +1344,7 @@ A linha inteira do cliente `2002` ocupa apenas **58 bytes** (`lp_len = 58`) na p
 
 Se procurarmos o texto `INICIO_TOAST` no arquivo principal da tabela `cliente`, ele **não está lá**:
 ```sh
-# 3.f.3
+# 4.f.3
 grep --text "INICIO_TOAST" "$ARQUIVO" || echo "Nao encontrado no arquivo principal!"
 ```
 
@@ -1115,7 +1355,7 @@ Nao encontrado no arquivo principal!
 
 Onde foram parar os 10.263 bytes do `nome`? Na tabela auxiliar **TOAST** associada à tabela `cliente` (`reltoastrelid`). Vamos consultar as fatias (*chunks*) na tabela TOAST e localizar seu arquivo físico em disco:
 ```sh
-# 3.f.4
+# 4.f.4
 ARQUIVO_TOAST="$PGDATA/$(psql -d ecommerce -tAc "SELECT pg_relation_filepath(reltoastrelid) FROM pg_class WHERE relname = 'cliente';")"
 echo "$ARQUIVO_TOAST"
 psql -d ecommerce -c \
@@ -1139,7 +1379,7 @@ Output:
 
 E buscando no arquivo físico da tabela TOAST (`$ARQUIVO_TOAST`), encontramos o início e o fim do nosso texto de 10 KB:
 ```sh
-# 3.f.5
+# 4.f.5
 grep --text -o "INICIO_TOAST_[0-9a-f]\{32\}" "$ARQUIVO_TOAST"
 grep --text -o "[0-9a-f]\{32\}_FIM_TOAST" "$ARQUIVO_TOAST"
 ```
@@ -1150,6 +1390,7 @@ INICIO_TOAST_c4ca4238a0b923820dcc509a6f75849b
 320722549d1751cf3f247855f937b982_FIM_TOAST
 ```
 
+![TOAST: como o PostgreSQL guarda atributos maiores que cerca de 2 KB sem cruzar a fronteira de uma página de 8 KB. No Caso 1 (id = 2001, seção 4.e), 3.000 bytes repetitivos são comprimidos via pglz para 65 bytes e cabem inline na página principal. No Caso 2 (id = 2002, seção 4.f), 10.263 bytes de hashes MD5 incompressíveis viram uma tupla de apenas 58 bytes na página principal com um ponteiro TOAST de 18 bytes apontando para 6 chunks de até 1.996 bytes no arquivo auxiliar pg_toast](diagramas/04f-toast-inline-e-externo.svg)
 
 ## Parabéns!
 
@@ -1157,35 +1398,41 @@ Você concluiu com sucesso o laboratório de armazenamento em linha com PostgreS
 
 Espero que este exercício tenha proporcionado uma compreensão prática sobre o funcionamento do modelo de armazenamento baseado em linha e como o PostgreSQL gerencia páginas de 8 KB, versões de registros (MVCC/HOT), limpeza física (`VACUUM`) e atributos grandes (`TOAST`) no disco.
 
+---
+
 ## Referências
 
-Para se aprofundar nos conceitos abordados neste laboratório:
+**Documentação do PostgreSQL 16**
 
-1. **PostgreSQL Documentation — Database Physical Storage**
-   https://www.postgresql.org/docs/16/storage.html
+1. [Database Physical Storage](https://www.postgresql.org/docs/16/storage.html): organização de diretórios (`$PGDATA/base`), arquivos (`relfilenode`) e forks.
+2. [Database Page Layout (`HeapTupleHeaderData`)](https://www.postgresql.org/docs/16/storage-page-layout.html): estrutura da página de 8 KB, *line pointers* (`lower`/`upper`) e cabeçalho das tuplas.
+3. [Concurrency Control (MVCC)](https://www.postgresql.org/docs/16/mvcc-intro.html): visibilidade por `xmin`/`xmax` e atualizações sem sobrescrita no lugar.
+4. [Heap-Only Tuples (HOT)](https://www.postgresql.org/docs/16/storage-hot.html): cadeias de versões dentro da mesma página sem novas entradas no índice.
+5. [Routine Vacuuming (`VACUUM` e `VACUUM FULL`)](https://www.postgresql.org/docs/16/routine-vacuuming.html): reciclagem de tuplas mortas e reescrita física.
+6. [TOAST (*The Oversized-Attribute Storage Technique*)](https://www.postgresql.org/docs/16/storage-toast.html): compressão inline e fatiamento em tabelas auxiliares `pg_toast`.
+7. [`pageinspect` Extension](https://www.postgresql.org/docs/16/pageinspect.html): inspeção de cabeçalhos de página e itens da heap via SQL.
+8. [WAL Configuration (checkpoints)](https://www.postgresql.org/docs/16/wal-configuration.html): `shared_buffers`, *write-ahead log* e descarregamento de páginas em disco.
 
-2. **PostgreSQL Documentation — Database Page Layout (`HeapTupleHeaderData`)**
-   https://www.postgresql.org/docs/16/storage-page-layout.html
+**Linha × coluna**
 
-3. **PostgreSQL Documentation — Concurrency Control (MVCC)**
-   https://www.postgresql.org/docs/16/mvcc-intro.html
+9. Abadi, D.; Madden, S.; Hachem, N. [Column-Stores vs. Row-Stores: How Different Are They Really?](https://doi.org/10.1145/1376616.1376712) SIGMOD 2008. O artigo clássico sobre o que separa os dois arranjos em cargas analíticas.
+10. Stonebraker, M. et al. [C-Store: A Column-oriented DBMS](https://dblp.org/rec/conf/vldb/StonebrakerABCCFLLMOORTZ05.html). VLDB 2005. O projeto que deu origem aos bancos colunares modernos, e que descreve o rowstore como *write-optimized*.
+11. Kleppmann, M. *Designing Data-Intensive Applications*. O'Reilly, 2017. Capítulo 3, "Storage and Retrieval": armazenamento em linha, em coluna, OLTP e OLAP.
+12. [Column-oriented DBMS](https://en.wikipedia.org/wiki/Column-oriented_DBMS), na Wikipedia: o conceito geral, com exemplos.
 
-4. **PostgreSQL Documentation — TOAST (*The Oversized-Attribute Storage Technique*)**
-   https://www.postgresql.org/docs/16/storage-toast.html
+**Ranking**
 
-5. **PostgreSQL Documentation — `pageinspect` Extension**
-   https://www.postgresql.org/docs/16/pageinspect.html
+13. [DB-Engines Ranking](https://db-engines.com/en/ranking) e o [método de cálculo](https://db-engines.com/en/ranking_definition) da pontuação.
 
-6. **PostgreSQL Documentation — WAL Configuration (checkpoints)**
-   https://www.postgresql.org/docs/16/wal-configuration.html
+### Marcas
 
-7. **Row-Oriented vs. Column-Oriented Storage** (conceito geral)
-   https://en.wikipedia.org/wiki/Column-oriented_DBMS
+Oracle e MySQL são marcas registradas da Oracle Corporation e/ou de suas afiliadas. Microsoft e SQL Server são marcas registradas da Microsoft Corporation. PostgreSQL e o logotipo do elefante são marcas registradas da PostgreSQL Community Association. Os nomes e logotipos são usados apenas para identificar os produtos; este material não tem relação com os titulares nem foi endossado por eles.
 
-8. **Designing Data-Intensive Applications** — Martin Kleppmann
-   Capítulo 3: "Storage and Retrieval" — cobre modelos de armazenamento em linha vs. coluna.
+---
 
-## Apêndice: Execução Local
+## Apêndices
+
+### A. Execução local
 
 Fora do horário de aula, é possível executar o mesmo ambiente em qualquer máquina (ou provedor de nuvem) com Docker disponível. A imagem é publicada para `linux/amd64` e `linux/arm64` (inclusive Macs com Apple Silicon).
 
@@ -1214,3 +1461,15 @@ ou
 docker rm -f postgres-lab
 
 ```
+
+### B. Troubleshooting
+
+| Sintoma | Causa provável | O que fazer |
+|---|---|---|
+| O `hd -C "$ARQUIVO"` mostra só zeros ou não exibe a última alteração | a página ainda está apenas em `shared_buffers` (e no WAL), sem checkpoint | execute `psql -d ecommerce -c "CHECKPOINT;"` |
+| `hd: : No such file or directory` ou `$ARQUIVO` vazio | você abriu um novo terminal ou rodou `VACUUM FULL` (que troca o `relfilenode`) | redefina a variável com `ARQUIVO="$PGDATA/$(psql -d ecommerce -tAc "SELECT pg_relation_filepath('cliente');")"` |
+| `Permission denied` ao ler `$PGDATA` ou `psql: command not found` | o comando rodou fora do terminal do code-server, por exemplo no CloudShell | abra um terminal no code-server (menu > **Terminal** > **New Terminal**) |
+| A IDE não abre no navegador logo depois do script | o Docker ainda está baixando a imagem | aguarde de 3 a 5 minutos e atualize a página |
+| A IDE não abre depois de reiniciar a instância | o IP público mudou | copie o novo **Public IPv4 address** no console do EC2 ([Retomando o laboratório](#retomando-o-laboratório)) |
+| O terminal fica com caracteres estranhos depois de um `cat "$ARQUIVO"` | o arquivo é binário, e alguns bytes são interpretados como comandos do terminal | digite `reset` e tecle Enter |
+| O `relfilenode`, os *LSNs* ou `xmin`/`xmax` no hexdump não batem com o texto | mudam conforme a execução e a sessão | é esperado: confira os deslocamentos (`lp_off`/`hex_off`), tamanhos e campos legíveis (`cpf` e `nome`) |
