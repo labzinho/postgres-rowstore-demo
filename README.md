@@ -175,11 +175,12 @@ ls -1d "$PGDATA"/base/*/
 
 ```
 /var/lib/postgresql/16/main/base/1/
+/var/lib/postgresql/16/main/base/16385/
 /var/lib/postgresql/16/main/base/4/
 /var/lib/postgresql/16/main/base/5/
 ```
 
-As pastas `1`, `4` e `5` são os bancos internos criados na inicialização (`template1`, `template0` e `postgres`). A pasta do banco `ecommerce`, que você cria na seção 2, vai aparecer aqui também com um número novo (por exemplo `16386`). O tamanho da página é definido no servidor:
+As pastas `1`, `4` e `5` são os bancos internos criados na inicialização (`template1`, `template0` e `postgres`), e a `16385` é o banco padrão do usuário do ambiente (`barbosa`). A pasta do banco `ecommerce`, que você cria na seção 2, vai aparecer aqui também com um número novo (por exemplo `16386`). O tamanho da página é definido no servidor:
 
 ```sh
 # 1.b.2
